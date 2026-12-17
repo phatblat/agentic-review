@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/phatblat/agentic-review/internal/infer"
 	"github.com/phatblat/agentic-review/internal/render"
 	"github.com/phatblat/agentic-review/internal/roster"
+	"github.com/phatblat/agentic-review/internal/schema"
 )
 
 // reviewFixture builds a gh.Fake fixture directory (the simulated GitHub
@@ -498,6 +500,193 @@ func TestSummons(t *testing.T) {
 			t.Errorf("Posted = %+v, want zero API writes for the bot's own marker echoed back", fake.Posted)
 		}
 	})
+}
+
+func TestReviewTriageInfraErrorFailsClosed(t *testing.T) {
+	prJSON := `{"number":7,"base_sha":"basesha","head_sha":"headsha","author_association":"OWNER"}`
+	filesJSON := `[{"path":"src/main.go","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}]`
+	fakeDir, configRoot := reviewFixture(t, prJSON, filesJSON, reviewModelsConfig)
+	fake, err := gh.LoadFake(fakeDir)
+	if err != nil {
+		t.Fatalf("LoadFake: %v", err)
+	}
+
+	cl := &keyedClient{errors: map[string]error{"triage-model": errors.New("lookup spark1.local: server misbehaving")}}
+	payload := []byte(`{"action":"opened","number":7,"pull_request":{"draft":false},"repository":{"name":"demo","owner":{"login":"acme"}}}`)
+	exit := Review(context.Background(), "pull_request", payload, ReviewDeps{
+		Port: fake, Client: cl, ConfigRoot: configRoot,
+		RunID: 1, RunURL: "https://x/runs/1", OutDir: t.TempDir(),
+	})
+	if exit != 1 {
+		t.Fatalf("Review exit = %d, want 1", exit)
+	}
+	var body string
+	for _, p := range fake.Posted {
+		if p.Method == "CreateIssueComment" {
+			body = p.Body
+		}
+	}
+	if !contains(body, "status=error") || !contains(body, "triage failed") || contains(body, "✅ No findings") {
+		t.Errorf("summary = %q, want status=error and triage failed without No findings", body)
+	}
+}
+
+func TestReviewTriageSchemaFailureIncludesSecurityFallback(t *testing.T) {
+	prJSON := `{"number":7,"base_sha":"basesha","head_sha":"headsha","author_association":"OWNER"}`
+	filesJSON := `[{"path":"src/main.go","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}]`
+	fakeDir, configRoot := reviewFixture(t, prJSON, filesJSON, reviewModelsConfig)
+	writeReviewFile(t, filepath.Join(fakeDir, "head", "src", "main.go"), "new\n")
+	fake, err := gh.LoadFake(fakeDir)
+	if err != nil {
+		t.Fatalf("LoadFake: %v", err)
+	}
+
+	cl := &keyedClient{responses: map[string]string{
+		"triage-model": `{"not":"valid"}`,
+		"review-model": `{"findings":[],"escalate":[]}`,
+	}}
+	outDir := t.TempDir()
+	payload := []byte(`{"action":"opened","number":7,"pull_request":{"draft":false},"repository":{"name":"demo","owner":{"login":"acme"}}}`)
+	exit := Review(context.Background(), "pull_request", payload, ReviewDeps{
+		Port: fake, Client: cl, ConfigRoot: configRoot,
+		RunID: 1, RunURL: "https://x/runs/1", OutDir: outDir,
+	})
+	if exit != 0 {
+		t.Fatalf("Review exit = %d, want 0", exit)
+	}
+	rosterData, err := os.ReadFile(filepath.Join(outDir, "roster.json"))
+	if err != nil {
+		t.Fatalf("read roster.json: %v", err)
+	}
+	if !contains(string(rosterData), `"id": "logic"`) || !contains(string(rosterData), `"id": "security"`) {
+		t.Errorf("roster.json = %s, want both logic and security in fallback roster", rosterData)
+	}
+	var body string
+	for _, p := range fake.Posted {
+		if p.Method == "CreateIssueComment" {
+			body = p.Body
+		}
+	}
+	if !contains(body, "conservative fallback roster ran") {
+		t.Errorf("summary = %q, want fallback roster notice", body)
+	}
+}
+
+func TestReviewAllTier2MembersFailPostsErrorSummary(t *testing.T) {
+	prJSON := `{"number":7,"base_sha":"basesha","head_sha":"headsha","author_association":"OWNER"}`
+	filesJSON := `[{"path":"src/main.go","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}]`
+	fakeDir, configRoot := reviewFixture(t, prJSON, filesJSON, reviewModelsConfig)
+	writeReviewFile(t, filepath.Join(fakeDir, "head", "src", "main.go"), "new\n")
+	fake, err := gh.LoadFake(fakeDir)
+	if err != nil {
+		t.Fatalf("LoadFake: %v", err)
+	}
+
+	cl := &keyedClient{
+		responses: map[string]string{
+			"triage-model": `{"risk":"low","complexity":"trivial","domains":[],"summary":"s","rationale":"r","suggested_personas":[],"confidence":0.7}`,
+		},
+		errors: map[string]error{"review-model": errors.New("connection refused")},
+	}
+	outDir := t.TempDir()
+	payload := []byte(`{"action":"opened","number":7,"pull_request":{"draft":false},"repository":{"name":"demo","owner":{"login":"acme"}}}`)
+	exit := Review(context.Background(), "pull_request", payload, ReviewDeps{
+		Port: fake, Client: cl, ConfigRoot: configRoot,
+		RunID: 1, RunURL: "https://x/runs/1", OutDir: outDir,
+	})
+	if exit != 1 {
+		t.Fatalf("Review exit = %d, want 1", exit)
+	}
+	var body string
+	for _, p := range fake.Posted {
+		if p.Method == "CreateIssueComment" {
+			body = p.Body
+		}
+	}
+	if !contains(body, "tier-2 execution failed") || !contains(body, "connection refused") || contains(body, "✅ No findings") {
+		t.Errorf("summary = %q, want tier-2 error with member failure reason", body)
+	}
+	budgetData, err := os.ReadFile(filepath.Join(outDir, "budget.json"))
+	if err != nil {
+		t.Fatalf("read budget.json: %v", err)
+	}
+	if !contains(string(budgetData), "connection refused") {
+		t.Errorf("budget.json = %s, want member error recorded", budgetData)
+	}
+}
+
+func TestReviewPriorErrorSummaryDoesNotBlockRerun(t *testing.T) {
+	prJSON := `{"number":7,"base_sha":"basesha","head_sha":"headsha","author_association":"OWNER"}`
+	filesJSON := `[{"path":"README.md","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,1 +1,1 @@\n-old\n+new\n"}]`
+	fakeDir, configRoot := reviewFixture(t, prJSON, filesJSON, reviewModelsConfig)
+	writeReviewFile(t, filepath.Join(fakeDir, "comments.json"),
+		`[{"id":99,"body":"<!-- agentic-review/1 kind=summary run=1 status=error history= -->\n## agentic-review\n\n❌ triage failed\n"}]`)
+	fake, err := gh.LoadFake(fakeDir)
+	if err != nil {
+		t.Fatalf("LoadFake: %v", err)
+	}
+
+	payload := []byte(`{"action":"edited","number":7,"pull_request":{"draft":false},"repository":{"name":"demo","owner":{"login":"acme"}}}`)
+	exit := Review(context.Background(), "pull_request", payload, ReviewDeps{
+		Port: fake, Client: noCallClient{t: t}, ConfigRoot: configRoot,
+		RunID: 2, RunURL: "https://x/runs/2", OutDir: t.TempDir(),
+	})
+	if exit != 0 {
+		t.Fatalf("Review exit = %d, want 0", exit)
+	}
+	if len(fake.Posted) == 0 {
+		t.Fatal("expected edited event to re-run after a prior status=error summary")
+	}
+}
+
+func TestReviewFindingsRawPreservesPreVerifyState(t *testing.T) {
+	prJSON := `{"number":7,"base_sha":"basesha","head_sha":"headsha","author_association":"OWNER"}`
+	filesJSON := `[{"path":"src/main.go","status":"modified","additions":1,"deletions":1,"patch":"@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n"}]`
+	fakeDir, configRoot := reviewFixture(t, prJSON, filesJSON, reviewModelsConfig)
+	writeReviewFile(t, filepath.Join(fakeDir, "head", "src", "main.go"), "line1\nnew\nline3\n")
+	fake, err := gh.LoadFake(fakeDir)
+	if err != nil {
+		t.Fatalf("LoadFake: %v", err)
+	}
+
+	cl := &keyedClient{responses: map[string]string{
+		"triage-model": `{"risk":"low","complexity":"trivial","domains":[],"summary":"s","rationale":"r","suggested_personas":[],"confidence":0.7}`,
+		"review-model": `{"findings":[{"category":"correctness","severity":"warning","title":"minor","claim":"c",` +
+			`"anchor":{"kind":"line","path":"src/main.go","start_line":2,"end_line":2,"ref":"head"},` +
+			`"evidence":[{"path":"src/main.go","start_line":2,"end_line":2,"source":"new"}],"confidence":0.6}],"escalate":[]}`,
+		"verify-model": `{"verdicts":[{"finding_id":"f-0001","result":"fail","reason":"too minor"}]}`,
+	}}
+	outDir := t.TempDir()
+	payload := []byte(`{"action":"opened","number":7,"pull_request":{"draft":false},"repository":{"name":"demo","owner":{"login":"acme"}}}`)
+	exit := Review(context.Background(), "pull_request", payload, ReviewDeps{
+		Port: fake, Client: cl, ConfigRoot: configRoot,
+		RunID: 1, RunURL: "https://x/runs/1", OutDir: outDir,
+	})
+	if exit != 0 {
+		t.Fatalf("Review exit = %d, want 0 (finding dropped by verifier)", exit)
+	}
+	rawBytes, err := os.ReadFile(filepath.Join(outDir, "findings.raw.json"))
+	if err != nil {
+		t.Fatalf("read findings.raw.json: %v", err)
+	}
+	var raw []schema.Finding
+	if err := json.Unmarshal(rawBytes, &raw); err != nil {
+		t.Fatalf("unmarshal findings.raw.json: %v", err)
+	}
+	if len(raw) != 1 || raw[0].Envelope.Verification.Disposition != schema.DispositionAccepted || raw[0].Payload.Severity != "warning" {
+		t.Errorf("findings.raw.json = %+v, want pre-verify accepted warning finding", raw)
+	}
+	finalBytes, err := os.ReadFile(filepath.Join(outDir, "findings.final.json"))
+	if err != nil {
+		t.Fatalf("read findings.final.json: %v", err)
+	}
+	var final []schema.Finding
+	if err := json.Unmarshal(finalBytes, &final); err != nil {
+		t.Fatalf("unmarshal findings.final.json: %v", err)
+	}
+	if len(final) != 0 {
+		t.Errorf("findings.final.json = %+v, want empty after verifier drop", final)
+	}
 }
 
 // jsonQuote renders s as a JSON string literal for hand-built payloads.

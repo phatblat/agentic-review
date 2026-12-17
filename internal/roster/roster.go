@@ -75,9 +75,10 @@ type TokenUsage struct {
 // serialise it without importing runner, which itself already imports
 // both roster and artifact's other domain types.
 type Budget struct {
-	Allocated map[string]int `json:"allocated"`
-	Consumed  map[string]int `json:"consumed"`
-	Usage     TokenUsage     `json:"usage"`
+	Allocated map[string]int    `json:"allocated"`
+	Consumed  map[string]int    `json:"consumed"`
+	Usage     TokenUsage        `json:"usage"`
+	Errors    map[string]string `json:"errors,omitempty"`
 }
 
 // candidate is roster.Compute's internal working representation of one

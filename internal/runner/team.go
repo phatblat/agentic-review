@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/phatblat/agentic-review/internal/classes"
@@ -47,13 +48,21 @@ type TeamDeps struct {
 	// own file layout) — mutually exclusive with RecordDir; a non-empty
 	// ReplayDir always wins.
 	ReplayDir string
+	// FallbackRoster is true when triage failed schema validation and the
+	// conservative fallback roster ran, so wave-2 recomputation keeps it.
+	FallbackRoster bool
 }
 
+// fallbackRosterIDs is the conservative tier-2 roster mandated by spec §2.3
+// when triage fails schema validation after retries.
+var fallbackRosterIDs = []string{"logic", "security"}
+
 type memberOutcome struct {
-	payloads []schema.Payload
-	escalate []string
-	tokens   int
-	err      error
+	payloads   []schema.Payload
+	escalate   []string
+	tokens     int
+	partialErr error
+	err        error
 }
 
 // Run executes every roster member concurrently, a semaphore of
@@ -83,7 +92,11 @@ func RunTeam(ctx context.Context, deps TeamDeps, reg persona.Registry, rst *rost
 		escalateIDs = append(escalateIDs, outcomes[m.ID].escalate...)
 	}
 	if len(escalateIDs) > 0 {
-		rst2, err := roster.Compute(reg, deps.Facts, deps.Assessment, deps.Cfg, escalateIDs...)
+		wave2IDs := escalateIDs
+		if deps.FallbackRoster {
+			wave2IDs = append(append([]string(nil), fallbackRosterIDs...), escalateIDs...)
+		}
+		rst2, err := roster.Compute(reg, deps.Facts, deps.Assessment, deps.Cfg, wave2IDs...)
 		if err != nil {
 			logx.Warn("runner: team: wave 2 roster recompute failed: %v", err)
 		} else {
@@ -106,16 +119,31 @@ func RunTeam(ctx context.Context, deps TeamDeps, reg persona.Registry, rst *rost
 	}
 
 	var all []schema.Finding
+	var failedIDs []string
+	ranCount, failedCount := 0, 0
+	recordErr := func(id, msg string) {
+		if budget.Errors == nil {
+			budget.Errors = map[string]string{}
+		}
+		budget.Errors[id] = msg
+	}
 	n := 0
 	for _, m := range finalRoster.Members {
 		oc, ran := outcomes[m.ID]
 		if !ran {
 			continue // wave 2 recompute failed; m never got dispatched
 		}
+		ranCount++
 		budget.Consumed[m.ID] = oc.tokens
 		if oc.err != nil {
+			failedCount++
+			failedIDs = append(failedIDs, m.ID)
+			recordErr(m.ID, oc.err.Error())
 			logx.Warn("runner: team: %s: %v", m.ID, oc.err)
 			continue
+		}
+		if oc.partialErr != nil {
+			recordErr(m.ID, "model judgment unavailable: "+oc.partialErr.Error())
 		}
 		rp := reg[m.ID]
 
@@ -132,6 +160,10 @@ func RunTeam(ctx context.Context, deps TeamDeps, reg persona.Registry, rst *rost
 		stamped = mechanicalValidate(ctx, stamped, deps.Store, coverage, diffPaths, deps.HeadSHA, deps.BaseSHA, maxFindings)
 
 		all = append(all, stamped...)
+	}
+
+	if ranCount > 0 && failedCount == ranCount {
+		return all, budget, fmt.Errorf("all %d team members failed (%s)", failedCount, strings.Join(failedIDs, ", "))
 	}
 
 	return all, budget, nil
@@ -160,9 +192,9 @@ func runWave(ctx context.Context, deps TeamDeps, reg persona.Registry, members [
 		go func(id string, rp *persona.ResolvedPersona) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			payloads, escalate, tokens, err := runMember(ctx, deps, rp, teamIDs)
+			oc := runMember(ctx, deps, rp, teamIDs)
 			mu.Lock()
-			outcomes[id] = memberOutcome{payloads: payloads, escalate: escalate, tokens: tokens, err: err}
+			outcomes[id] = oc
 			mu.Unlock()
 		}(m.ID, rp)
 	}
@@ -172,45 +204,62 @@ func runWave(ctx context.Context, deps TeamDeps, reg persona.Registry, members [
 
 // runMember dispatches one roster member's turn: a deterministic-kind
 // persona to internal/handlers, an agent-kind persona to the model.
-func runMember(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona, teamIDs []string) ([]schema.Payload, []string, int, error) {
+func runMember(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona, teamIDs []string) memberOutcome {
 	if rp.Kind == persona.KindDeterministic {
-		payloads, err := runDeterministic(ctx, deps, rp)
-		return payloads, nil, 0, err
+		payloads, partialErr, err := runDeterministic(ctx, deps, rp)
+		return memberOutcome{payloads: payloads, partialErr: partialErr, err: err}
 	}
-	return runAgent(ctx, deps, rp, teamIDs)
+	payloads, escalate, tokens, err := runAgent(ctx, deps, rp, teamIDs)
+	return memberOutcome{payloads: payloads, escalate: escalate, tokens: tokens, err: err}
 }
 
-func runDeterministic(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona) ([]schema.Payload, error) {
+func runDeterministic(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona) ([]schema.Payload, error, error) {
 	if rp.Runtime == nil {
-		return nil, fmt.Errorf("deterministic persona %q has no runtime.handler", rp.ID)
+		return nil, nil, fmt.Errorf("deterministic persona %q has no runtime.handler", rp.ID)
 	}
 	switch rp.Runtime.Handler {
 	case "builtin/dep-risk":
-		return handlers.DepRisk(ctx, deps.OSVClient, deps.DepsDevClient, deps.Facts.Deps.Changed), nil
+		return handlers.DepRisk(ctx, deps.OSVClient, deps.DepsDevClient, deps.Facts.Deps.Changed), nil, nil
 	case "builtin/config-guard":
-		return handlers.ConfigGuard(ctx, handlers.ConfigGuardInput{
-			Client:       infer.Select(deps.Client, deps.ReplayDir, deps.RecordDir, rp.ID),
-			Cfg:          deps.Cfg,
-			ReviewModel:  rp.Model,
-			MaxTokens:    rp.Budget.MaxTokens,
-			SystemPrompt: rp.SystemPrompt(deps.Prompts),
-			Store:        deps.Store,
-			Files:        deps.Files,
-			FileClasses:  deps.FileClasses,
-			BaseSHA:      deps.BaseSHA,
-			HeadSHA:      deps.HeadSHA,
-			PRTitle:      deps.PR.Title,
-			PRBody:       deps.PR.Body,
+		var partialErr error
+		payloads, err := handlers.ConfigGuard(ctx, handlers.ConfigGuardInput{
+			Client:               infer.Select(deps.Client, deps.ReplayDir, deps.RecordDir, rp.ID),
+			Cfg:                  deps.Cfg,
+			ReviewModel:          rp.Model,
+			MaxTokens:            rp.Budget.MaxTokens,
+			SystemPrompt:         rp.SystemPrompt(deps.Prompts),
+			Store:                deps.Store,
+			Files:                deps.Files,
+			FileClasses:          deps.FileClasses,
+			BaseSHA:              deps.BaseSHA,
+			HeadSHA:              deps.HeadSHA,
+			PRTitle:              deps.PR.Title,
+			PRBody:               deps.PR.Body,
+			OnModelJudgmentError: func(e error) { partialErr = e },
 		})
+		return payloads, partialErr, err
 	default:
-		return nil, fmt.Errorf("unknown deterministic handler %q", rp.Runtime.Handler)
+		return nil, nil, fmt.Errorf("unknown deterministic handler %q", rp.Runtime.Handler)
 	}
 }
 
 const (
-	maxAgentTurns   = 30 // safety valve against a runaway tool-calling loop
-	maxAgentRetries = 2  // spec §16's retry budget on a schema-validation failure
+	maxAgentTurns         = 30         // safety valve against a runaway tool-calling loop
+	maxAgentRetries       = 2          // spec §16's retry budget on a schema-validation failure
+	approxBytesPerToken   = 4          // conservative byte-to-token ratio for prompt size checks
+	defaultMaxPromptBytes = 512 * 1024 // ~128k tokens when context_window is unset
 )
+
+func maxPromptBytes(contextWindow, maxTokens int) (int, error) {
+	if contextWindow <= 0 {
+		return defaultMaxPromptBytes, nil
+	}
+	avail := contextWindow - maxTokens
+	if avail <= 0 {
+		return 0, fmt.Errorf("model context_window (%d) leaves no room for prompt after max_tokens (%d)", contextWindow, maxTokens)
+	}
+	return avail * approxBytesPerToken, nil
+}
 
 func runAgent(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona, teamIDs []string) ([]schema.Payload, []string, int, error) {
 	if rp.Model == nil {
@@ -232,8 +281,21 @@ func runAgent(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPersona, t
 	}
 	userContent += "\n" + personaIDsBlock("escalate", otherPersonaIDs(teamIDs, rp.ID)) + "\n"
 
+	systemPrompt := rp.SystemPrompt(deps.Prompts)
+	promptLimit, err := maxPromptBytes(binding.ContextWindow, rp.Budget.MaxTokens)
+	if err != nil {
+		logx.Error("runner: %s: %v", rp.ID, err)
+		return nil, nil, 0, err
+	}
+	if promptBytes := len(systemPrompt) + len(userContent); promptBytes > promptLimit {
+		perr := fmt.Errorf("prompt size %d bytes exceeds max %d bytes (context_window=%d, max_tokens=%d)",
+			promptBytes, promptLimit, binding.ContextWindow, rp.Budget.MaxTokens)
+		logx.Error("runner: %s: %v", rp.ID, perr)
+		return nil, nil, 0, perr
+	}
+
 	messages := []infer.Message{
-		{Role: "system", Content: rp.SystemPrompt(deps.Prompts)},
+		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: userContent},
 	}
 

@@ -53,6 +53,7 @@ type Input struct {
 	SkipReason         string
 	ErrorStage         string
 	FallbackRosterUsed bool
+	FailedMembers      []render.FailedMember
 }
 
 // Post lists existing review comments for dedup, places every accepted
@@ -118,7 +119,8 @@ func Post(ctx context.Context, in Input) error {
 		SkipReason: in.SkipReason, ErrorStage: in.ErrorStage, FallbackRosterUsed: in.FallbackRosterUsed,
 		Counts: counts, NotOnChangedLines: notOnChangedLines, IsFork: in.IsFork, SuggestedFixLangs: langs,
 		Filtered: filtered, SuppressedByCap: capSuppressed1 + capSuppressed2,
-		Team: in.Team, TotalTokens: in.TotalTokens, Duration: in.Duration, History: in.History,
+		FailedMembers: in.FailedMembers,
+		Team:          in.Team, TotalTokens: in.TotalTokens, Duration: in.Duration, History: in.History,
 	})
 	if err != nil {
 		return fmt.Errorf("post: render summary: %w", err)

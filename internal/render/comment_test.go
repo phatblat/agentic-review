@@ -141,6 +141,50 @@ func TestSummaryErrorVariant(t *testing.T) {
 	}
 }
 
+func TestSummaryPartialFailureAndFallbackNotice(t *testing.T) {
+	got, err := Summary(SummaryInput{
+		RunID:              1,
+		RunURL:             "https://github.com/o/r/actions/runs/1",
+		FallbackRosterUsed: true,
+		Team: []TeamMember{
+			{ID: "logic", ResolvedModel: "review/m@host"},
+			{ID: "dep-risk"},
+		},
+		FailedMembers: []FailedMember{
+			{ID: "logic", Reason: "dial tcp: lookup spark1.local: server misbehaving"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if !strings.Contains(got, "status=partial") {
+		t.Errorf("marker missing status=partial: %q", got)
+	}
+	if strings.Contains(got, "✅ No findings") {
+		t.Errorf("partial failure must not render clean checkmark: %q", got)
+	}
+	if !strings.Contains(got, "### Incomplete review") || !strings.Contains(got, "`logic`: dial tcp") {
+		t.Errorf("missing failed member details: %q", got)
+	}
+	if !strings.Contains(got, "logic (review/m@host) [failed]") {
+		t.Errorf("footer missing [failed] tag: %q", got)
+	}
+	if !strings.Contains(got, "conservative fallback roster ran") {
+		t.Errorf("missing fallback roster notice: %q", got)
+	}
+	if !strings.Contains(got, "[run log](https://github.com/o/r/actions/runs/1)") {
+		t.Errorf("missing run-log link on partial failure: %q", got)
+	}
+
+	cleanFallback, err := Summary(SummaryInput{RunID: 2, FallbackRosterUsed: true})
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if !strings.Contains(cleanFallback, "✅ No findings") || !strings.Contains(cleanFallback, "conservative fallback roster ran") {
+		t.Errorf("clean fallback summary = %q, want both no-findings and fallback notice", cleanFallback)
+	}
+}
+
 func TestSummaryFindingsVariant(t *testing.T) {
 	notOnChanged := testFinding("blocker", "Path traversal", "security", "security")
 	notOnChanged.Payload.Anchor = schema.Anchor{Kind: schema.AnchorPR}

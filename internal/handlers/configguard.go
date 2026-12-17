@@ -48,11 +48,12 @@ type ConfigGuardInput struct {
 	// — the latter can't be recognised from the path alone, so ConfigGuard
 	// reuses the same classification facts.Assemble already computed
 	// rather than re-deriving GITHUB_WORKFLOW_REF itself.
-	FileClasses map[string]classes.Class
-	BaseSHA     string
-	HeadSHA     string
-	PRTitle     string
-	PRBody      string
+	FileClasses          map[string]classes.Class
+	BaseSHA              string
+	HeadSHA              string
+	PRTitle              string
+	PRBody               string
+	OnModelJudgmentError func(error)
 }
 
 // ConfigGuard implements builtin/config-guard (spec §12.4): a deterministic
@@ -95,6 +96,9 @@ func ConfigGuard(ctx context.Context, in ConfigGuardInput) ([]schema.Payload, er
 	judged, err := judgeIntent(ctx, in, diffText.String())
 	if err != nil {
 		logx.Warn("config-guard: model judgment unavailable: %v", err)
+		if in.OnModelJudgmentError != nil {
+			in.OnModelJudgmentError(err)
+		}
 	} else {
 		out = append(out, judged...)
 	}
