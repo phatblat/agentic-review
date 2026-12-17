@@ -54,17 +54,16 @@ func mechanicalValidate(ctx context.Context, findings []schema.Finding, store *g
 }
 
 // groundEvidence checks every evidence entry against the file content at
-// the appropriate ref (head, or base for a ref:base/deleted-code anchor)
-// and returns the entries with their line numbers corrected to where the
-// quoted text actually is.
+// the anchor's ref first, then the other side (head and base), and returns
+// the entries with their line numbers corrected to where the quoted text
+// actually is.
 //
-// A ModelAuthored finding (config-guard's judgment pass) is shown both the
-// base and head text of each config file, and "X changed from A to B" quotes
-// both, but a finding carries a single anchor.ref. Each of its entries is
-// therefore tried against the anchor's side first and then the other side;
-// the quote must still appear verbatim in one of the two real files, which
-// is all that grounding defends. If neither side matches, the failure
-// reports the anchor's side.
+// Findings frequently quote both removed and added lines ("X changed from A
+// to B") or cite a deleted file while carrying a single anchor.ref. Trying
+// the anchor's side first and then the other keeps the core invariant — the
+// quoted code must appear verbatim in a real file at one of the two reviewed
+// refs — without dropping valid two-sided findings. If neither side matches,
+// the failure reports the anchor's side.
 //
 // The invariant worth defending is that the quoted code exists in the
 // file: that is what separates a checkable finding from an invented one.
@@ -88,7 +87,7 @@ func groundEvidence(ctx context.Context, f schema.Finding, store *gh.ContentStor
 	if f.Payload.Anchor.Ref == schema.RefBase {
 		sides = []evidenceSide{base, head}
 	}
-	if !f.Envelope.ModelAuthored {
+	if sides[1].sha == "" {
 		sides = sides[:1]
 	}
 
@@ -300,6 +299,12 @@ func truncateFindings(findings []schema.Finding, maxFindings int) []schema.Findi
 	copy(out, findings)
 	for idx := range drop {
 		out[idx].Envelope.Verification.Disposition = schema.DispositionDropped
+		out[idx].Envelope.Verification.Verdicts = append(out[idx].Envelope.Verification.Verdicts, schema.EnvelopeVerdict{
+			Lens:    "truncation",
+			Result:  "fail",
+			Checked: "mechanical",
+			Reason:  fmt.Sprintf("exceeded max_findings=%d", maxFindings),
+		})
 	}
 	return out
 }
