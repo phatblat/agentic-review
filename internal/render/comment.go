@@ -271,7 +271,7 @@ func summaryStatus(in SummaryInput) string {
 		return "skipped"
 	case in.ErrorStage != "":
 		return "error"
-	case len(in.FailedMembers) > 0 && totalCount(in.Counts) == 0:
+	case len(in.FailedMembers) > 0:
 		return "partial"
 	case hasNothingToShow(in):
 		return "clean"
