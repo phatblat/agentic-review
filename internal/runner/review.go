@@ -193,11 +193,11 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 		logx.Warn("review: triage: %v (falling back to logic, security, verifier/groundedness)", triageErr)
 	}
 
-	var extraIDs []string
+	var fallbackIDs []string
 	if fallbackRosterUsed {
-		extraIDs = fallbackRosterIDs
+		fallbackIDs = fallbackRosterIDs
 	}
-	rst, err := roster.Compute(reg, f, assessment, cfg, extraIDs...)
+	rst, err := roster.ComputeWithFallback(reg, f, assessment, cfg, fallbackIDs)
 	if err != nil {
 		return failInfra(ctx, deps, ev, "roster compute", err, priorHistory)
 	}

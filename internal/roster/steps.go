@@ -159,6 +159,12 @@ func escalateFromWave2(escalateIDs []string, reg persona.Registry, team *[]*cand
 	}
 }
 
+func addFallbackIDs(fallbackIDs []string, reg persona.Registry, team *[]*candidate, teamSet map[string]bool, skipped map[string]string) {
+	for _, id := range fallbackIDs {
+		tryEscalate(reg, team, teamSet, skipped, id, "fallback after triage failure")
+	}
+}
+
 // tryEscalate adds id to team if it is registered, not already a member,
 // and the team is under the hard MaxTeamSize ceiling.
 func tryEscalate(reg persona.Registry, team *[]*candidate, teamSet map[string]bool, skipped map[string]string, id, reason string) {
