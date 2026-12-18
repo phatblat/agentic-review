@@ -246,7 +246,7 @@ func runDeterministic(ctx context.Context, deps TeamDeps, rp *persona.ResolvedPe
 const (
 	maxAgentTurns         = 30         // safety valve against a runaway tool-calling loop
 	maxAgentRetries       = 2          // spec §16's retry budget on a schema-validation failure
-	approxBytesPerToken   = 4          // conservative byte-to-token ratio for prompt size checks
+	approxBytesPerToken   = 3          // conservative byte-to-token ratio for dense code diffs and JSON
 	defaultMaxPromptBytes = 512 * 1024 // ~128k tokens when context_window is unset
 )
 
