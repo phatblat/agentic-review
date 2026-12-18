@@ -157,10 +157,18 @@ type SummaryInput struct {
 
 	Filtered        []FilteredEntry
 	SuppressedByCap int
+	FailedMembers   []FailedMember
 	Team            []TeamMember
 	TotalTokens     int
 	Duration        time.Duration
 	History         []HistoryEntry
+}
+
+// FailedMember records a tier-2 persona that errored (or degraded) during the
+// run so the summary comment never presents an incomplete review as clean.
+type FailedMember struct {
+	ID     string
+	Reason string
 }
 
 // TeamMember is one roster member credited in the summary footer's "👥"
@@ -194,7 +202,9 @@ func Summary(in SummaryInput) (string, error) {
 		if in.FallbackRosterUsed {
 			b.WriteString(" (fallback roster ran)")
 		}
-		b.WriteString("\n\n---\n")
+		b.WriteString("\n")
+		writeFailedMembers(&b, in.FailedMembers)
+		b.WriteString("\n---\n")
 		writeFooter(&b, in)
 		if in.RunURL != "" {
 			fmt.Fprintf(&b, "\n📋 [run log](%s)", in.RunURL)
@@ -202,13 +212,25 @@ func Summary(in SummaryInput) (string, error) {
 		b.WriteString("\n")
 		return b.String(), nil
 	case hasNothingToShow(in):
-		b.WriteString("✅ No findings\n\n---\n")
+		b.WriteString("✅ No findings\n")
+		if in.FallbackRosterUsed {
+			b.WriteString("\n⚠️ Triage failed schema validation; conservative fallback roster ran.\n")
+		}
+		b.WriteString("\n---\n")
 		writeFooter(&b, in)
 		b.WriteString("\n")
 		return b.String(), nil
 	}
 
-	writeCountsLine(&b, in.Counts)
+	if totalCount(in.Counts) == 0 && len(in.FailedMembers) > 0 {
+		b.WriteString("⚠️ No findings (incomplete review — some reviewers failed)\n")
+	} else {
+		writeCountsLine(&b, in.Counts)
+	}
+	if in.FallbackRosterUsed {
+		b.WriteString("\n⚠️ Triage failed schema validation; conservative fallback roster ran.\n")
+	}
+	writeFailedMembers(&b, in.FailedMembers)
 
 	if len(in.NotOnChangedLines) > 0 {
 		b.WriteString("\n### Findings not on changed lines\n\n")
@@ -236,6 +258,9 @@ func Summary(in SummaryInput) (string, error) {
 	if in.SuppressedByCap > 0 {
 		fmt.Fprintf(&b, "\n%d findings suppressed by cap", in.SuppressedByCap)
 	}
+	if len(in.FailedMembers) > 0 && in.RunURL != "" {
+		fmt.Fprintf(&b, "\n📋 [run log](%s)", in.RunURL)
+	}
 	b.WriteString("\n")
 	return b.String(), nil
 }
@@ -246,6 +271,8 @@ func summaryStatus(in SummaryInput) string {
 		return "skipped"
 	case in.ErrorStage != "":
 		return "error"
+	case len(in.FailedMembers) > 0:
+		return "partial"
 	case hasNothingToShow(in):
 		return "clean"
 	default:
@@ -254,7 +281,17 @@ func summaryStatus(in SummaryInput) string {
 }
 
 func hasNothingToShow(in SummaryInput) bool {
-	return totalCount(in.Counts) == 0 && len(in.NotOnChangedLines) == 0 && len(in.Filtered) == 0 && in.SuppressedByCap == 0
+	return totalCount(in.Counts) == 0 && len(in.NotOnChangedLines) == 0 && len(in.Filtered) == 0 && in.SuppressedByCap == 0 && len(in.FailedMembers) == 0
+}
+
+func writeFailedMembers(b *strings.Builder, failed []FailedMember) {
+	if len(failed) == 0 {
+		return
+	}
+	b.WriteString("\n### Incomplete review\n\n")
+	for _, m := range failed {
+		fmt.Fprintf(b, "- ⚠️ `%s`: %s\n", m.ID, m.Reason)
+	}
 }
 
 func totalCount(counts map[string]int) int {
@@ -299,12 +336,20 @@ func writeInlineFinding(b *strings.Builder, f schema.Finding, isFork bool, lang 
 
 func writeFooter(b *strings.Builder, in SummaryInput) {
 	if len(in.Team) > 0 {
+		failed := make(map[string]bool, len(in.FailedMembers))
+		for _, fm := range in.FailedMembers {
+			failed[fm.ID] = true
+		}
 		parts := make([]string, 0, len(in.Team))
 		for _, m := range in.Team {
+			suffix := ""
+			if failed[m.ID] {
+				suffix = " [failed]"
+			}
 			if m.ResolvedModel == "" {
-				parts = append(parts, fmt.Sprintf("%s (deterministic)", m.ID))
+				parts = append(parts, fmt.Sprintf("%s (deterministic)%s", m.ID, suffix))
 			} else {
-				parts = append(parts, fmt.Sprintf("%s (%s)", m.ID, m.ResolvedModel))
+				parts = append(parts, fmt.Sprintf("%s (%s)%s", m.ID, m.ResolvedModel, suffix))
 			}
 		}
 		fmt.Fprintf(b, "👥 %s\n", strings.Join(parts, " · "))

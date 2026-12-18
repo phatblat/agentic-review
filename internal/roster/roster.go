@@ -75,9 +75,10 @@ type TokenUsage struct {
 // serialise it without importing runner, which itself already imports
 // both roster and artifact's other domain types.
 type Budget struct {
-	Allocated map[string]int `json:"allocated"`
-	Consumed  map[string]int `json:"consumed"`
-	Usage     TokenUsage     `json:"usage"`
+	Allocated map[string]int    `json:"allocated"`
+	Consumed  map[string]int    `json:"consumed"`
+	Usage     TokenUsage        `json:"usage"`
+	Errors    map[string]string `json:"errors,omitempty"`
 }
 
 // candidate is roster.Compute's internal working representation of one
@@ -93,6 +94,12 @@ type candidate struct {
 // order from spec §3.4: required, volunteers, excludes, cap, floor,
 // escalation, verifiers, budgets.
 func Compute(reg persona.Registry, f *facts.Facts, a *schema.Assessment, cfg *config.Config, escalateIDs ...string) (*Roster, error) {
+	return ComputeWithFallback(reg, f, a, cfg, nil, escalateIDs...)
+}
+
+// ComputeWithFallback is Compute with an optional list of fallback persona IDs
+// added when triage failed and could not supply an assessment.
+func ComputeWithFallback(reg persona.Registry, f *facts.Facts, a *schema.Assessment, cfg *config.Config, fallbackIDs []string, escalateIDs ...string) (*Roster, error) {
 	checkEnv, err := activation.NewEnv(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("roster: build check env: %w", err)
@@ -169,6 +176,7 @@ func Compute(reg persona.Registry, f *facts.Facts, a *schema.Assessment, cfg *co
 	}
 	escalateFromTriage(a, reg, &team, teamSet, skipped)
 	escalateFromWave2(escalateIDs, reg, &team, teamSet, skipped)
+	addFallbackIDs(fallbackIDs, reg, &team, teamSet, skipped)
 
 	// Step 7: verifiers.
 	verifiers := computeVerifierLenses(team, f)

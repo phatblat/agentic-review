@@ -178,12 +178,64 @@ func TestRunTeamMemberFailureDoesNotCancelPeers(t *testing.T) {
 	store, headSHA := teamTestStore(t)
 	deps := TeamDeps{Client: cl, Cfg: cfg, Facts: &facts.Facts{}, Prompts: map[string]string{}, Store: store, HeadSHA: headSHA}
 
-	findings, _, err := RunTeam(context.Background(), deps, reg, rst)
+	findings, budget, err := RunTeam(context.Background(), deps, reg, rst)
 	if err != nil {
 		t.Fatalf("RunTeam: %v, want a nil top-level error even though one member failed", err)
 	}
 	if len(findings) != 1 || findings[0].Payload.Title != "healthy finding" {
 		t.Fatalf("findings = %+v, want exactly the healthy persona's finding", findings)
+	}
+	if !strings.Contains(budget.Errors["broken"], "endpoint unreachable") {
+		t.Errorf("budget.Errors = %+v, want broken member's error recorded", budget.Errors)
+	}
+}
+
+func TestRunTeamAllMembersFailReturnsError(t *testing.T) {
+	defs := []persona.Definition{
+		agentDef("a", "cap-a", 1000),
+		agentDef("b", "cap-b", 1000),
+	}
+	cfg := teamTestCfg(map[string]string{"cap-a": "model-a", "cap-b": "model-b"})
+	reg := resolveTeam(t, defs, cfg)
+	rst, err := roster.Compute(reg, &facts.Facts{}, nil, cfg)
+	if err != nil {
+		t.Fatalf("roster.Compute: %v", err)
+	}
+
+	cl := &keyedClient{errors: map[string]error{
+		"model-a": errors.New("dns failure"),
+		"model-b": errors.New("dns failure"),
+	}}
+	deps := TeamDeps{Client: cl, Cfg: cfg, Facts: &facts.Facts{}, Prompts: map[string]string{}}
+
+	_, budget, err := RunTeam(context.Background(), deps, reg, rst)
+	if err == nil || !strings.Contains(err.Error(), "all 2 team members failed") {
+		t.Fatalf("RunTeam err = %v, want all-members-failed error", err)
+	}
+	if len(budget.Errors) != 2 {
+		t.Errorf("budget.Errors = %+v, want both failed members recorded", budget.Errors)
+	}
+}
+
+func TestRunTeamPromptTooLargeFailsBeforeCallingModel(t *testing.T) {
+	defs := []persona.Definition{agentDef("logic", "review", 100)}
+	cfg := teamTestCfg(map[string]string{"review": "review-model"})
+	mb := cfg.Models["review"]
+	mb.ContextWindow = 120 // leaves 20 tokens = 80 bytes for prompt
+	cfg.Models["review"] = mb
+	reg := resolveTeam(t, defs, cfg)
+	rst, err := roster.Compute(reg, &facts.Facts{}, nil, cfg)
+	if err != nil {
+		t.Fatalf("roster.Compute: %v", err)
+	}
+
+	deps := TeamDeps{Client: noCallClient{t: t}, Cfg: cfg, Facts: &facts.Facts{}, Prompts: map[string]string{"logic": strings.Repeat("x", 200)}}
+	_, budget, err := RunTeam(context.Background(), deps, reg, rst)
+	if err == nil {
+		t.Fatal("RunTeam err = nil, want error when prompt exceeds context_window")
+	}
+	if !strings.Contains(budget.Errors["logic"], "prompt size") || !strings.Contains(budget.Errors["logic"], "exceeds max") {
+		t.Errorf("budget.Errors = %+v, want prompt-size error for logic", budget.Errors)
 	}
 }
 

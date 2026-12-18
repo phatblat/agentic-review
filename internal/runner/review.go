@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -99,8 +101,10 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 		if comments, err := deps.Port.ListIssueComments(ctx, ev.Repo, ev.PRNumber); err == nil {
 			for _, c := range comments {
 				if m, ok := render.Parse(c.Body); ok && m.Kind == "summary" {
-					priorSummary = true
 					priorHistory = decodeHistory(m.Fields["history"])
+					if status := m.Fields["status"]; status != "error" && status != "partial" {
+						priorSummary = true
+					}
 				}
 			}
 		} else {
@@ -176,13 +180,24 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 	assessment, triageErr := RunTriage(ctx, infer.Select(deps.Client, deps.ReplayDir, deps.RecordDir, "triage"), reg, prompts, cfg, f, TriageInput{
 		Title: pr.Title, Body: pr.Body, Commits: commitMessages(ctx, deps, ev),
 	})
-	fallbackRosterUsed := triageErr != nil
+	_ = art.WriteTriage(assessment)
+	fallbackRosterUsed := false
 	if triageErr != nil {
+		if !errors.Is(triageErr, ErrTriageFailed) {
+			return failInfraWithDetails(ctx, deps, ev, "triage", triageErr, priorHistory, post.Input{
+				TotalTokens: meter.Usage().TotalTokens,
+				Duration:    time.Since(start),
+			})
+		}
+		fallbackRosterUsed = true
 		logx.Warn("review: triage: %v (falling back to logic, security, verifier/groundedness)", triageErr)
 	}
-	_ = art.WriteTriage(assessment)
 
-	rst, err := roster.Compute(reg, f, assessment, cfg)
+	var fallbackIDs []string
+	if fallbackRosterUsed {
+		fallbackIDs = fallbackRosterIDs
+	}
+	rst, err := roster.ComputeWithFallback(reg, f, assessment, cfg, fallbackIDs)
 	if err != nil {
 		return failInfra(ctx, deps, ev, "roster compute", err, priorHistory)
 	}
@@ -198,15 +213,25 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 	teamDeps := TeamDeps{
 		Client: deps.Client, Cfg: cfg, Facts: f, Assessment: assessment, Prompts: prompts,
 		Files: files, FileClasses: fileClasses, Store: store, BaseSHA: pr.BaseSHA, HeadSHA: pr.HeadSHA,
-		PR:            PRContext{Title: pr.Title, Body: pr.Body, Commits: commitMessages(ctx, deps, ev)},
-		OSVClient:     deps.OSVClient,
-		DepsDevClient: deps.DepsDevClient,
-		RecordDir:     deps.RecordDir,
-		ReplayDir:     deps.ReplayDir,
+		PR:             PRContext{Title: pr.Title, Body: pr.Body, Commits: commitMessages(ctx, deps, ev)},
+		OSVClient:      deps.OSVClient,
+		DepsDevClient:  deps.DepsDevClient,
+		RecordDir:      deps.RecordDir,
+		ReplayDir:      deps.ReplayDir,
+		FallbackRoster: fallbackRosterUsed,
 	}
 	findings, budget, err := RunTeam(ctx, teamDeps, reg, rst)
+	rawFindings := cloneFindings(findings)
 	if err != nil {
-		return failInfra(ctx, deps, ev, "tier-2 execution", err, priorHistory)
+		populateBudgetUsage(budget, meter)
+		_ = art.WriteFindingsRaw(rawFindings)
+		_ = art.WriteVerdicts(envelopeVerdicts(findings))
+		_ = art.WriteFindingsFinal(findings)
+		_ = art.WriteBudget(budget)
+		return failInfraWithDetails(ctx, deps, ev, "tier-2 execution", err, priorHistory, post.Input{
+			Team: teamFooter(rst), TotalTokens: totalConsumed(budget), Duration: time.Since(start),
+			FallbackRosterUsed: fallbackRosterUsed, FailedMembers: failedMembers(budget),
+		})
 	}
 
 	verifyEnv := verify.Env{
@@ -215,18 +240,20 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 	}
 	findings, _, err = verify.Run(ctx, findings, verifyEnv)
 	if err != nil {
-		return failInfra(ctx, deps, ev, "verification lenses", err, priorHistory)
+		populateBudgetUsage(budget, meter)
+		_ = art.WriteFindingsRaw(rawFindings)
+		_ = art.WriteVerdicts(envelopeVerdicts(rawFindings))
+		_ = art.WriteFindingsFinal(nil)
+		_ = art.WriteBudget(budget)
+		return failInfraWithDetails(ctx, deps, ev, "verification lenses", err, priorHistory, post.Input{
+			Team: teamFooter(rst), TotalTokens: totalConsumed(budget), Duration: time.Since(start),
+			FallbackRosterUsed: fallbackRosterUsed, FailedMembers: failedMembers(budget),
+		})
 	}
 
-	usage := meter.Usage()
-	budget.Usage = roster.TokenUsage{
-		Prompt:       usage.PromptTokens,
-		CachedPrompt: usage.PromptTokensDetails.CachedTokens,
-		Completion:   usage.CompletionTokens,
-		Total:        usage.TotalTokens,
-	}
+	populateBudgetUsage(budget, meter)
 
-	_ = art.WriteFindingsRaw(findings)
+	_ = art.WriteFindingsRaw(rawFindings)
 	_ = art.WriteVerdicts(envelopeVerdicts(findings))
 	_ = art.WriteFindingsFinal(findings)
 	_ = art.WriteBudget(budget)
@@ -241,14 +268,14 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 		RunID: deps.RunID, RunURL: deps.RunURL, Trigger: ev.Trigger(),
 		Findings: findings, DiffPaths: diffPaths, Caps: cfg.Review.Caps,
 		Team: teamFooter(rst), TotalTokens: totalConsumed(budget), Duration: time.Since(start), History: history,
-		FallbackRosterUsed: fallbackRosterUsed,
+		FallbackRosterUsed: fallbackRosterUsed, FailedMembers: failedMembers(budget),
 	}); err != nil {
 		logx.Error("review: post: %v", err)
 		return 1
 	}
 
 	writeActionOutputs(post.SeverityCounts(findings), totalConsumed(budget), rst)
-	return gate.Exit(findings, cfg, f, false)
+	return gate.Exit(findings, cfg, f, len(budget.Errors) > 0)
 }
 
 // handleSummons implements spec §11.2's issue_comment path: skip-fast on
@@ -366,16 +393,66 @@ func firstFailedCheck(checks []validate.RuleCheck) *validate.RuleCheck {
 // failInfra logs an ::error:: and posts the error summary variant plus
 // exit 1 (spec item 41a).
 func failInfra(ctx context.Context, deps ReviewDeps, ev *ghevent.Event, stage string, err error, priorHistory []render.HistoryEntry) int {
+	return failInfraWithDetails(ctx, deps, ev, stage, err, priorHistory, post.Input{})
+}
+
+func failInfraWithDetails(ctx context.Context, deps ReviewDeps, ev *ghevent.Event, stage string, err error, priorHistory []render.HistoryEntry, extra post.Input) int {
 	logx.Error("review: %s: %v", stage, err)
-	postErr := post.Post(ctx, post.Input{
-		Port: deps.Port, Repo: ev.Repo, Number: ev.PRNumber,
-		RunID: deps.RunID, RunURL: deps.RunURL, Trigger: ev.Trigger(),
-		ErrorStage: stage, History: priorHistory,
-	})
-	if postErr != nil {
+	extra.Port = deps.Port
+	extra.Repo = ev.Repo
+	extra.Number = ev.PRNumber
+	extra.RunID = deps.RunID
+	extra.RunURL = deps.RunURL
+	extra.Trigger = ev.Trigger()
+	extra.ErrorStage = stage
+	extra.History = priorHistory
+	if postErr := post.Post(ctx, extra); postErr != nil {
 		logx.Error("review: post error summary: %v", postErr)
 	}
 	return 1
+}
+
+func populateBudgetUsage(budget *roster.Budget, meter *infer.Meter) {
+	if budget == nil || meter == nil {
+		return
+	}
+	usage := meter.Usage()
+	budget.Usage = roster.TokenUsage{
+		Prompt:       usage.PromptTokens,
+		CachedPrompt: usage.PromptTokensDetails.CachedTokens,
+		Completion:   usage.CompletionTokens,
+		Total:        usage.TotalTokens,
+	}
+}
+
+func failedMembers(budget *roster.Budget) []render.FailedMember {
+	if budget == nil || len(budget.Errors) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(budget.Errors))
+	for id := range budget.Errors {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]render.FailedMember, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, render.FailedMember{ID: id, Reason: budget.Errors[id]})
+	}
+	return out
+}
+
+func cloneFindings(in []schema.Finding) []schema.Finding {
+	if in == nil {
+		return nil
+	}
+	out := make([]schema.Finding, len(in))
+	for i, f := range in {
+		if f.Envelope.Verification.Verdicts != nil {
+			f.Envelope.Verification.Verdicts = append([]schema.EnvelopeVerdict(nil), f.Envelope.Verification.Verdicts...)
+		}
+		out[i] = f
+	}
+	return out
 }
 
 // postSkip renders and upserts the tier-0 skip summary and writes the

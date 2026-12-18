@@ -126,6 +126,9 @@ func renderDiffBlock(files []gh.File) string {
 	b.WriteString("Diff hunks:\n")
 	for _, f := range files {
 		if f.Patch == "" {
+			if f.Additions+f.Deletions > 0 {
+				fmt.Fprintf(&b, "(diff patch omitted by GitHub for %s; +%d/-%d — use read_file if available)\n", f.Path, f.Additions, f.Deletions)
+			}
 			continue
 		}
 		b.WriteString(infer.WrapUntrusted("diff:"+f.Path, f.Patch))

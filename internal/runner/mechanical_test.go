@@ -125,7 +125,8 @@ func TestMechanicalValidateModelAuthoredEvidenceMayComeFromEitherSide(t *testing
 		finding("two-sided-head-anchor", det, true, schema.RefHead, oldQuote, newQuote),
 		finding("two-sided-base-anchor", det, true, schema.RefBase, newQuote, oldQuote),
 		finding("in-neither-side", det, true, schema.RefBase, oldQuote, invented),
-		finding("agent-no-fallback", persona.KindAgent, false, "", deleted),
+		finding("agent-deleted-default-ref", persona.KindAgent, false, "", deleted),
+		finding("agent-two-sided", persona.KindAgent, false, schema.RefHead, oldQuote, newQuote),
 	}, store, nil, map[string]bool{"c.yaml": true, "deleted.yaml": true}, "headsha", "basesha", 50)
 
 	got := map[string]schema.Disposition{}
@@ -133,11 +134,12 @@ func TestMechanicalValidateModelAuthoredEvidenceMayComeFromEitherSide(t *testing
 		got[f.Envelope.ID] = f.Envelope.Verification.Disposition
 	}
 	want := map[string]bool{ // true = dropped
-		"deleted-default-ref":   false,
-		"two-sided-head-anchor": false,
-		"two-sided-base-anchor": false,
-		"in-neither-side":       true,
-		"agent-no-fallback":     true, // agents get no second side
+		"deleted-default-ref":       false,
+		"two-sided-head-anchor":     false,
+		"two-sided-base-anchor":     false,
+		"in-neither-side":           true,
+		"agent-deleted-default-ref": false,
+		"agent-two-sided":           false,
 	}
 	for id, dropped := range want {
 		if isDropped := got[id] == schema.DispositionDropped; isDropped != dropped {
@@ -359,6 +361,9 @@ func TestMechanicalValidateTruncationDropsLowestSeverityFirst(t *testing.T) {
 	}
 	if nitOut.Envelope.Verification.Disposition != schema.DispositionDropped {
 		t.Errorf("nit disposition = %q, want dropped (lowest severity, over the cap)", nitOut.Envelope.Verification.Disposition)
+	}
+	if len(nitOut.Envelope.Verification.Verdicts) != 1 || nitOut.Envelope.Verification.Verdicts[0].Lens != "truncation" || !strings.Contains(nitOut.Envelope.Verification.Verdicts[0].Reason, "max_findings=1") {
+		t.Errorf("nit verdicts = %+v, want a truncation verdict citing max_findings=1", nitOut.Envelope.Verification.Verdicts)
 	}
 	if blockerOut.Envelope.Verification.Disposition == schema.DispositionDropped {
 		t.Errorf("blocker was dropped by truncation, want it exempt")
