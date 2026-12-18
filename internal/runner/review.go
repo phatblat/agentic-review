@@ -185,7 +185,8 @@ func Review(ctx context.Context, eventName string, payload []byte, deps ReviewDe
 	if triageErr != nil {
 		if !errors.Is(triageErr, ErrTriageFailed) {
 			return failInfraWithDetails(ctx, deps, ev, "triage", triageErr, priorHistory, post.Input{
-				Duration: time.Since(start),
+				TotalTokens: meter.Usage().TotalTokens,
+				Duration:    time.Since(start),
 			})
 		}
 		fallbackRosterUsed = true
